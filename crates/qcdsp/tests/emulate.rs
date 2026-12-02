@@ -1,6 +1,6 @@
 //! Opt-in end-to-end check of generated device code without a device.
 //!
-//! The generated blob is disassembled by the independent research decoder
+//! The generated blob is disassembled by an independent external decoder
 //! (`QC_BLOBDIS`, a separate GPL tool run as a subprocess), and that text is
 //! executed here. Each example is called the way the kernel calls Volume's
 //! callbacks and must match the host reference on both channels (a mono block

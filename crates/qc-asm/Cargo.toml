@@ -6,6 +6,7 @@ rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 repository.workspace = true
+description = "SHARC+ ISA48 and VISA instruction encoder for Quad Cortex DSP blocks"
 
 [dependencies]
 thiserror.workspace = true

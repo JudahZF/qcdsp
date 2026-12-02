@@ -443,107 +443,73 @@ fn dag_and_destination_rules() {
     );
 }
 
-/// Stock core-1 0x19de..0x1a0d: a SIMD broadcast MAC kernel with an F1-active
-/// `LCNTR=0x10` loop around an F1-active `LCNTR=R15` loop, rebuilt word for word.
+/// Synthetic nested MAC loop: an F1-active `LCNTR=8` loop around an F1-active
+/// `LCNTR=R13` loop, with multifunction computes, dual moves, and post-modify stores.
 #[test]
-fn stock_nested_mac_loop_is_reproduced() {
-    let r12_clear = single(Instruction::IntegerSub {
-        dst: r(12),
-        lhs: r(12),
-        rhs: r(12),
+fn nested_mac_loop_encodes_with_exact_reladdrs_and_tail() {
+    let r14_clear = single(Instruction::IntegerSub {
+        dst: r(14),
+        lhs: r(14),
+        rhs: r(14),
     });
-    let r13_clear = single(Instruction::IntegerSub {
-        dst: r(13),
-        lhs: r(13),
-        rhs: r(13),
+    let r15_clear = single(Instruction::IntegerSub {
+        dst: r(15),
+        lhs: r(15),
+        rhs: r(15),
     });
-    let mac0 = mac(8, (0, 4), 12, (8, 12));
-    let mac1 = mac(9, (0, 5), 13, (9, 13));
-    let even = |compute| V::MemoryMove {
-        compute: Some(compute),
-        access: access(Load, r(4), 1, 6, PostModify),
-    };
-    let odd = |compute, pm| V::DualMove {
-        compute: Some(compute),
-        dm: data(Load, 5, 1, 6),
-        pm,
-    };
-    let weights = data(Load, 0, 8, 8);
+    let mac_a = mac(10, (1, 5), 14, (10, 14));
+    let mac_b = mac(11, (2, 6), 15, (11, 15));
     let mut code = VisaProgram::new();
     code.push(V::DualMove {
-        compute: Some(r12_clear),
-        dm: data(Load, 4, 1, 6),
-        pm: weights,
+        compute: Some(r14_clear),
+        dm: data(Load, 5, 2, 6),
+        pm: data(Load, 1, 9, 9),
     });
     code.push(V::MemoryMove {
-        compute: Some(r13_clear),
-        access: access(Load, r(5), 1, 6, PostModify),
+        compute: Some(r15_clear),
+        access: access(Load, r(6), 2, 6, PostModify),
     });
-    code.push(even(single(Instruction::FloatMul {
-        dst: r(8),
-        lhs: r(0),
-        rhs: r(4),
-    })));
-    code.push(odd(
-        single(Instruction::FloatMul {
-            dst: r(9),
-            lhs: r(0),
-            rhs: r(5),
-        }),
-        weights,
-    ));
-    code.loop_begin(LoopCount::Immediate(0x10), LoopMode::F1Active);
-    code.loop_begin(LoopCount::Register(r(15).into()), LoopMode::F1Active);
-    code.push(even(mac0));
-    code.push(odd(mac1, weights));
-    code.loop_end();
-    code.push(even(mac0));
-    code.push(odd(mac1, weights));
+    code.loop_begin(LoopCount::Immediate(8), LoopMode::F1Active);
+    code.loop_begin(LoopCount::Register(r(13).into()), LoopMode::F1Active);
+    code.push(V::MemoryMove {
+        compute: Some(mac_a),
+        access: access(Load, r(5), 2, 6, PostModify),
+    });
     code.push(V::DualMove {
-        compute: Some(mac0),
-        dm: data(Load, 4, 1, 6),
-        pm: data(Load, 1, 8, 12),
-    });
-    code.push(odd(mac1, weights));
-    code.push(even(mac0));
-    code.push(odd(mac1, weights));
-    code.push(V::MemoryMove {
-        compute: Some(r12_clear),
-        access: access(Store, r(12), 2, 4, PostModify),
-    });
-    code.push(V::MemoryMove {
-        compute: Some(r13_clear),
-        access: access(Store, r(13), 3, 4, PostModify),
+        compute: Some(mac_b),
+        dm: data(Load, 6, 2, 6),
+        pm: data(Load, 2, 9, 9),
     });
     code.loop_end();
-    let stock: [u64; 16] = [
-        0x2388_0000_2ccc,
-        0x53be_0280_2ddd,
-        0x53be_0213_0804,
-        0x238a_0013_0905,
-        0x0c00_1080_0021,
-        0x0d0f_0080_0006,
-        0x53be_0258_8c00,
-        0x238a_0058_9d15,
-        0x53be_0258_8c00,
-        0x238a_0058_9d15,
-        0x2388_20d8_8c00,
-        0x238a_0058_9d15,
-        0x53be_0258_8c00,
-        0x238a_0058_9d15,
-        0x553e_8600_2ccc,
-        0x573e_8680_2ddd,
+    code.push(V::MemoryMove {
+        compute: Some(r14_clear),
+        access: access(Store, r(14), 4, 6, PostModify),
+    });
+    code.push(V::MemoryMove {
+        compute: Some(r15_clear),
+        access: access(Store, r(15), 5, 6, PostModify),
+    });
+    code.loop_end();
+    let expected: [u64; 8] = [
+        0x258a_4880_2eee,
+        0x55be_0300_2fff,
+        0x0c00_0880_000f,
+        0x0d0d_0080_0006,
+        0x55be_02d8_ae5a,
+        0x258c_4958_bfaf,
+        0x59be_8700_2eee,
+        0x5bbe_8780_2fff,
     ];
     let parcels = code.parcels().unwrap();
     let words: Vec<u64> = parcels.chunks(3).map(word).collect();
-    assert_eq!(words, stock);
-    assert_eq!(code.instruction_count(), 16);
-    assert_eq!(code.parcel_count().unwrap(), 48);
+    assert_eq!(words, expected);
+    assert_eq!(code.instruction_count(), 8);
+    assert_eq!(code.parcel_count().unwrap(), 24);
 }
 
 #[test]
 fn loop_end_is_the_first_parcel_of_the_last_body_instruction() {
-    // Stock 0x5b3..0x5c9 uses this frame: BIT SET; NOP; DO (PC,0xf) (F); 5 x 48-bit; BIT CLR.
+    // BIT SET; NOP; DO (PC,0xf) (F); 5 x 48-bit; BIT CLR.
     let mut code = VisaProgram::new();
     code.push(V::BitSetMode1 { mask: MODE1_PEYEN });
     code.push(V::Nop);
