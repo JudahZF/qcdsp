@@ -90,8 +90,8 @@ mod tests {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
     }
 
-    /// Vectors from Python's `cryptography` package running the toolkit's
-    /// derivation with synthetic secrets (no device keys).
+    /// Vectors from Python's `cryptography` package running this derivation
+    /// with synthetic secrets (no device keys).
     #[test]
     fn matches_python_oracle() {
         let cipher = NdspCipher::derive(b"test-secret-123");

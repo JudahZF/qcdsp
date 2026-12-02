@@ -141,7 +141,7 @@ impl KernelMap {
         Ok(())
     }
 
-    /// Reads the research map format: objects `calls` and `data`, each
+    /// Reads the JSON kernel map format: objects `calls` and `data`, each
     /// `{"0x<core1>": {"core2": "0x…", "core3": "0x…", "core4": "0x…"}}`.
     /// Other top-level keys (such as `note`) are ignored.
     pub fn from_json(text: &str) -> Result<Self> {

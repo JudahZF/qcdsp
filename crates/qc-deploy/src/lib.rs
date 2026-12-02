@@ -69,8 +69,8 @@ pub enum Error {
 }
 
 /// The on-disk SHA-256 of ZenUI and the five runtime files of one firmware build
-/// on one unit. These are encrypted/on-disk hashes, not the Python toolkit's
-/// plaintext hashes. [`known_pins`] makes the pins of the supported builds;
+/// on one unit. These are encrypted/on-disk hashes, not plaintext hashes.
+/// [`known_pins`] makes the pins of the supported builds;
 /// the current tree's identity is never accepted automatically.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
