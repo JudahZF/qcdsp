@@ -1,15 +1,22 @@
 //! Network (IR 3) code: the frame kernels that process runs before its sample loop, and the
-//! ring setup that init and recovery run. The memory plan is in [`super::frame`].
+//! ring setup that init and recovery run. The memory plan, and its two orders, are in
+//! [`super::frame`].
 //!
 //! Registers in the network phase (process saves the preserved ones):
 //! - I0 state, I3 arena (bank and frame buffers), I4 scratch.
-//! - I1 the convolution input, read with BDCST1 so both PEs get the same value; I2 the output;
-//!   I5 the elementwise input; I8 the weights (DAG2); I10 an elementwise operand through DAG2.
-//!   A ring buffer sets B and L of its index register, so post-modify and MODIFY wrap.
-//! - I9 a fused condition (BDCST9), I11 the bias pairs.
-//! - Convolutions: M0-M4 step I1 (see [`conv`]), M2 the output row; M8 = 2, M9 the weight
-//!   rewind, M10 and M11 the condition and residual rows. Elementwise kernels: M3 = M8 = 2. The C
-//!   runtime keeps M5 = 0, M6 = 1, M13 = 0.
+//! - Elementwise kernels: I5 the input, I2 the output, I10 an operand through DAG2; M3 = M8 = 2.
+//!   A channel-major kernel runs once per channel, stepping its pointers to the next plane.
+//! - Time-major convolutions ([`conv`]): I1 the input, read with BDCST1 so both PEs get the same
+//!   value; I2 the output; I8 the weights (DAG2); I9 a fused condition (BDCST9); I10 the
+//!   residual; I11 the bias pairs. M0-M4 step I1, M2 the output row; M8 = 2, M9 the weight
+//!   rewind, M10 and M11 the condition and residual rows. A ring sets B and L of its index
+//!   register, so post-modify and MODIFY wrap.
+//! - Channel-major convolutions ([`paired_conv`]): I1, I2, I4 and I5 one input channel each
+//!   (or I1 all of them, without history); I3 the residual or sum, then the arena again; the
+//!   output and sum stores through a free one of those or I10 and I11; I8 the weights, I9 the
+//!   condition. M0 = P, M1 and M11 the last output channel, M2 and M3, M4 the input steps; M8 =
+//!   2, M9 the weight rewind, M10 = P.
+//! - The C runtime keeps M5 = 0, M6 = 1, M13 = 0.
 //!
 //! Each kernel runs in SIMD (PEx and PEy) between `BIT SET MODE1` and `BIT CLR MODE1`, each
 //! followed by a NOP for the one-cycle effect latency. Every loop body is made of 48-bit
@@ -23,7 +30,7 @@ use qc_asm::{
 
 use super::{
     emit::{ARENA, SCRATCH_INDEX, STATE, i, m, r, ureg_i, ureg_m, ureg_r, word},
-    frame::{ConvKernel, FrameBuffer, Kernel, TANH_CONSTANTS},
+    frame::{self, ConvKernel, Kernel, Order, TANH_CONSTANTS, Term},
     layout::{Layout, NetworkLayout},
     template::BLOCK_SAMPLES,
 };
@@ -113,18 +120,27 @@ fn set(code: &mut VisaProgram, register: UniversalRegister, value: i32) {
     });
 }
 
-/// Point index register `index` at this call's first row of `buffer`: a ring sets B and L from
-/// the state, then I at the cursor; another buffer is the arena plus its offset.
+/// Point index register `index` at this call's first row of `buffer` (channel 0). A
+/// time-major ring sets B and L from the state, then I at the cursor; any other buffer is
+/// addressed linearly (L = 0): a channel-major call never wraps.
 fn point(code: &mut VisaProgram, network: &NetworkLayout, index: u8, buffer: usize) {
     let plan = &network.plan.buffers[buffer];
     match network.rings.iter().find(|ring| ring.buffer == buffer) {
-        Some(ring) => {
+        Some(ring) if network.plan.order == Order::TimeMajor => {
             code.push(V::LoadDmOffset {
                 dst: ureg_b(index),
                 index: i(STATE),
                 offset: word(ring.base),
             });
-            set(code, ureg_l(index), plan.words() as i32);
+            set(code, ureg_l(index), plan.ring_words() as i32);
+            code.push(V::LoadDmOffset {
+                dst: ureg_i(index),
+                index: i(STATE),
+                offset: word(ring.cursor),
+            });
+        }
+        Some(ring) => {
+            set(code, ureg_l(index), 0);
             code.push(V::LoadDmOffset {
                 dst: ureg_i(index),
                 index: i(STATE),
@@ -145,6 +161,99 @@ fn point(code: &mut VisaProgram, network: &NetworkLayout, index: u8, buffer: usi
     }
 }
 
+/// Point `index` at row `-back` of channel `channel` of a channel-major ring, with B and L on
+/// that channel's ring so that post-modify wraps in it.
+fn point_channel(
+    code: &mut VisaProgram,
+    network: &NetworkLayout,
+    index: u8,
+    buffer: usize,
+    channel: u32,
+    back: i32,
+) {
+    let plan = &network.plan.buffers[buffer];
+    let ring = network
+        .rings
+        .iter()
+        .find(|ring| ring.buffer == buffer)
+        .expect("a convolution with history reads a ring");
+    let channel_offset = word(channel * plan.channel_words);
+    // Writing B also sets I: B goes first, from I, then I from the cursor (linear, L = 0).
+    set(code, ureg_l(index), 0);
+    code.push(V::LoadDmOffset {
+        dst: ureg_b(index),
+        index: i(STATE),
+        offset: word(ring.base),
+    });
+    if channel_offset != 0 {
+        code.push(V::ModifyIndex {
+            index: i(index),
+            offset: channel_offset,
+        });
+        code.push(V::Transfer {
+            dst: ureg_b(index),
+            src: ureg_i(index),
+        });
+    }
+    code.push(V::LoadDmOffset {
+        dst: ureg_i(index),
+        index: i(STATE),
+        offset: word(ring.cursor),
+    });
+    if channel_offset != 0 {
+        code.push(V::ModifyIndex {
+            index: i(index),
+            offset: channel_offset,
+        });
+    }
+    set(code, ureg_l(index), plan.ring_words() as i32);
+    if back != 0 {
+        code.push(V::ModifyIndex {
+            index: i(index),
+            offset: -back,
+        });
+    }
+}
+
+/// The blocks an elementwise kernel runs over this call: (count, words of each, words from the
+/// end of one to the start of the next). Time-major, one block of every row; channel-major,
+/// one block per channel.
+fn blocks(network: &NetworkLayout, buffer: usize) -> (u32, u32, i32) {
+    let plan = &network.plan.buffers[buffer];
+    match network.plan.order {
+        Order::TimeMajor => (1, BLOCK_SAMPLES * plan.row_words, 0),
+        Order::ChannelMajor => (
+            plan.channels,
+            BLOCK_SAMPLES,
+            word(plan.channel_words) - BLOCK_SAMPLES as i32,
+        ),
+    }
+}
+
+/// Runs `body` (which returns its extra looped instructions) once per block, stepping
+/// `pointers` from one block to the next.
+fn per_block(
+    code: &mut VisaProgram,
+    (count, _, hop): (u32, u32, i32),
+    pointers: &[u8],
+    mut body: impl FnMut(&mut VisaProgram) -> u64,
+) -> u64 {
+    if count == 1 {
+        return body(code);
+    }
+    let mut inner = 0;
+    let outer = loop_cost(code, count, |code| {
+        inner = body(code);
+        for &index in pointers {
+            code.push(V::ModifyIndex {
+                index: i(index),
+                offset: hop,
+            });
+        }
+    });
+    outer + inner * u64::from(count)
+}
+
 fn simd(code: &mut VisaProgram, on: bool, mask: u32) {
     code.push(if on {
         V::BitSetMode1 { mask }
@@ -152,10 +261,6 @@ fn simd(code: &mut VisaProgram, on: bool, mask: u32) {
         V::BitClearMode1 { mask }
     });
     code.push(V::Nop);
-}
-
-fn padded(buffer: &FrameBuffer) -> u32 {
-    buffer.row_words()
 }
 
 /// The network phase of process for a mono block: copy channel A into buffer 0, run every
@@ -184,7 +289,7 @@ pub(super) fn network_phase(
     });
     set(code, ureg_l(SRC), 0);
     point(code, net, OUT, 0);
-    set(code, ureg_m(3), 2);
+    set(code, ureg_m(3), net.plan.buffers[0].row_words as i32);
     looped += loop_cost(code, BLOCK_SAMPLES, |code| {
         code.push(one_access(None, load(0, SRC, 6)));
         code.push(one_access(None, store(0, OUT, 3)));
@@ -197,7 +302,13 @@ pub(super) fn network_phase(
     for kernel in &net.plan.kernels {
         let op = match kernel {
             Kernel::Conv(conv_kernel) => {
-                looped += conv(code, network, net, conv_kernel, weights);
+                looped += match net.plan.order {
+                    Order::TimeMajor => conv(code, network, net, conv_kernel, weights),
+                    Order::ChannelMajor => {
+                        let arena = layout.arena.expect("a network has an arena").pointer;
+                        paired_conv(code, network, net, conv_kernel, weights, arena)
+                    }
+                };
                 continue;
             }
             Kernel::Tanh { op, sum } => {
@@ -246,7 +357,7 @@ pub(super) fn network_phase(
             index: i(STATE),
             offset: word(ring.base),
         });
-        set(code, ureg_l(SCRATCH_INDEX), buffer.words() as i32);
+        set(code, ureg_l(SCRATCH_INDEX), buffer.ring_words() as i32);
         code.push(V::LoadDmOffset {
             dst: ureg_i(SCRATCH_INDEX),
             index: i(STATE),
@@ -254,7 +365,7 @@ pub(super) fn network_phase(
         });
         code.push(V::ModifyIndex {
             index: i(SCRATCH_INDEX),
-            offset: word(BLOCK_SAMPLES * padded(buffer)),
+            offset: word(BLOCK_SAMPLES * buffer.row_words),
         });
         code.push(V::Transfer {
             dst: ureg_r(2),
@@ -269,7 +380,7 @@ pub(super) fn network_phase(
     for index in RING_INDICES {
         set(code, ureg_l(index), 0);
     }
-    // The sample loop reads the output (one channel, two words a row) through I5.
+    // The sample loop reads the output (one channel, `row_words` a row) through I5.
     point(code, net, SRC, network.output);
     (code.instruction_count() - before) as u64 + looped
 }
@@ -310,7 +421,10 @@ fn conv(
         unreachable!("a convolution kernel runs a convolution")
     };
     let (input_buffer, output_buffer) = (&net.plan.buffers[*input], &net.plan.buffers[*output]);
-    let (row_in, row_out) = (padded(input_buffer) as i32, padded(output_buffer) as i32);
+    let (row_in, row_out) = (
+        input_buffer.row_words as i32,
+        output_buffer.row_words as i32,
+    );
     let inputs = input_buffer.channels as usize;
     let taps = *taps;
     let n = inputs * taps;
@@ -340,13 +454,13 @@ fn conv(
     }
     let condition = kernel.condition.map(|buffer| {
         point(code, net, COND, buffer);
-        set(code, ureg_m(10), padded(&net.plan.buffers[buffer]) as i32);
-        padded(&net.plan.buffers[buffer]) as i32
+        set(code, ureg_m(10), net.plan.buffers[buffer].row_words as i32);
+        net.plan.buffers[buffer].row_words as i32
     });
     let residual = kernel.residual.map(|buffer| {
         point(code, net, OPERAND, buffer);
-        set(code, ureg_m(11), padded(&net.plan.buffers[buffer]) as i32);
-        padded(&net.plan.buffers[buffer]) as i32
+        set(code, ureg_m(11), net.plan.buffers[buffer].row_words as i32);
+        net.plan.buffers[buffer].row_words as i32
     });
     // I1 alternates rows: row t to row t + 1 (M0); from row t + 1 to the next term of row t:
     // the next tap of the same input (M1), the first tap of the next input (M3), or, after the
@@ -555,6 +669,501 @@ fn row_pair(code: &mut VisaProgram, n: usize, taps: usize, terms: usize, residua
     }
 }
 
+/// Index registers of the input channels of a channel-major convolution with history, one
+/// circular ring each.
+const CHANNELS: [u8; frame::CHANNEL_MAJOR_CHANNELS] = [X, OUT, SCRATCH_INDEX, SRC];
+/// Channel-major convolution: the residual or the sum it adds to (DAG1, linear; restored to the
+/// arena afterwards), the output and the sum it stores (DAG2).
+const EXTRA: u8 = ARENA;
+
+/// The index registers a channel-major convolution stores its output and its sum through:
+/// DAG1 (DM bus, M0 and M1) when an index register is free and the DM bus has fewer of the
+/// tail's accesses, else I10 and I11 (PM bus, M10 and M11).
+#[derive(Clone, Copy)]
+struct Stores {
+    out: u8,
+    sum: u8,
+}
+/// F7: the slope of a fused activation (both PEs).
+const SLOPE: u8 = 7;
+
+/// A channel-major convolution: each instruction computes rows `t` (PEx) and `t + 1` (PEy) of
+/// one output, with a weight stored twice and one SIMD load per input channel and term.
+///
+/// Registers: lane `l` (an output, see [`frame::Lanes`]) has its weight in F`l`,
+/// its product in F`8+l` and its sum in F`12+l`; inputs alternate F4 and F5 by term, the
+/// condition is F6 (through I9). Each multiply-add adds the lane's previous product.
+///
+/// Addressing: with history, input channel `c` is a ring in its own index register
+/// ([`CHANNELS`]) that steps M3 = d to the next tap and M4 = 2 − (K − 1)·d after the last;
+/// without, I1 steps M0 = P through the channels and M2 = 2 − (C − 1)·P after the last. The
+/// output, residual and sum walk the output channels with M0 or M10 = P and M1 or M11 =
+/// 2 − (O − 1)·P. The weight stream (I8, M8 = 2) rewinds with M9 on its last weight.
+fn paired_conv(
+    code: &mut VisaProgram,
+    network: &Network,
+    net: &NetworkLayout,
+    kernel: &ConvKernel,
+    weights_pointer: u32,
+    arena_pointer: u32,
+) -> u64 {
+    let Op::Conv {
+        input,
+        output,
+        kernel: taps,
+        dilation,
+        ..
+    } = &network.ops[kernel.op]
+    else {
+        unreachable!("a convolution kernel runs a convolution")
+    };
+    let plan = &net.plan;
+    let (inputs, taps) = (plan.buffers[*input].channels, *taps);
+    let plane = word(plan.buffers[*output].channel_words);
+    let back = (taps as i32 - 1) * *dilation as i32;
+    let terms = frame::terms(inputs as usize, taps, kernel.condition.is_some());
+    let extra = kernel.residual.or(kernel
+        .sum
+        .filter(|&(_, copy)| !copy)
+        .map(|(buffer, _)| buffer));
+    let input_access = |term: Term, register: u8| {
+        let Term::Input { channel, tap } = term else {
+            unreachable!("the condition is read through I9")
+        };
+        if taps > 1 {
+            load(
+                register,
+                CHANNELS[channel],
+                if tap + 1 < taps { 3 } else { 4 },
+            )
+        } else {
+            load(
+                register,
+                X,
+                if channel + 1 < inputs as usize { 0 } else { 2 },
+            )
+        }
+    };
+
+    if taps > 1 {
+        guards(code, net, *input);
+        set(code, ureg_m(3), *dilation as i32);
+        set(code, ureg_m(4), 2 - back);
+    } else {
+        set(code, ureg_m(2), 2 - (inputs as i32 - 1) * plane);
+    }
+    set(code, ureg_m(0), plane);
+    set(code, ureg_m(8), 2);
+    set(code, ureg_m(10), plane);
+
+    let lanes = frame::Lanes {
+        outputs: plan.buffers[*output].channels as usize,
+    };
+    let outputs = lanes.outputs;
+    let macs = lanes.macs(terms.len());
+    let stores = {
+        let mut free: Vec<u8> = if taps > 1 {
+            CHANNELS[inputs as usize..].to_vec()
+        } else {
+            CHANNELS[1..].to_vec()
+        };
+        let mut dm = 1 + if extra.is_some() { outputs } else { 0 };
+        let mut pm = lanes.count() + 1 + usize::from(kernel.condition.is_some());
+        let mut pick = |dag2: u8| {
+            if dm <= pm && !free.is_empty() {
+                dm += outputs;
+                free.remove(0)
+            } else {
+                pm += outputs;
+                dag2
+            }
+        };
+        let out = pick(OPERAND);
+        let sum = if kernel.sum.is_some() {
+            pick(BIAS)
+        } else {
+            BIAS
+        };
+        Stores { out, sum }
+    };
+
+    if taps > 1 {
+        for channel in 0..inputs {
+            point_channel(code, net, CHANNELS[channel as usize], *input, channel, back);
+        }
+    } else {
+        point(code, net, X, *input);
+    }
+    point(code, net, stores.out, *output);
+    if let Some((buffer, _)) = kernel.sum {
+        point(code, net, stores.sum, buffer);
+    }
+    if let Some(buffer) = kernel.condition {
+        point(code, net, COND, buffer);
+    }
+    // Last: the other pointers start from the arena in I3.
+    if let Some(buffer) = extra {
+        point(code, net, EXTRA, buffer);
+    }
+    code.push(V::LoadDmOffset {
+        dst: ureg_i(WEIGHTS),
+        index: i(STATE),
+        offset: word(weights_pointer),
+    });
+    if kernel.weights > 0 {
+        code.push(V::ModifyIndex {
+            index: i(WEIGHTS),
+            offset: word(kernel.weights),
+        });
+    }
+    let end = 2 - (outputs as i32 - 1) * plane;
+    set(code, ureg_m(1), end);
+    set(code, ureg_m(11), end);
+    set(
+        code,
+        ureg_m(9),
+        -2 * (lanes.count() + macs.len() - 1) as i32,
+    );
+
+    simd(code, true, MODE1_PEYEN);
+    if let Some(slope) = kernel.activation {
+        code.push(V::LoadImmediate {
+            dst: ureg_r(SLOPE),
+            value: slope.to_bits(),
+        });
+    }
+    // The first row pair's sums, weight and inputs; each row pair loads the next's.
+    let first_weight = if macs.len() == 1 { 9 } else { 8 };
+    let prologue = (0..lanes.count())
+        .map(|lane| load(12 + lane as u8, WEIGHTS, 8))
+        .chain([load(macs[0].1 as u8, WEIGHTS, first_weight)])
+        .chain(kernel.condition.map(|_| load(6, COND, 8)));
+    for access in prologue {
+        code.push(one_access(None, access));
+    }
+    code.push(one_access(None, input_access(terms[0], 4)));
+    let looped = loop_cost(code, BLOCK_SAMPLES / 2, |code| {
+        paired_row(code, kernel, stores, &terms, lanes, &macs, &input_access)
+    });
+    simd(code, false, MODE1_PEYEN);
+    if extra.is_some() {
+        code.push(V::LoadDmOffset {
+            dst: ureg_i(ARENA),
+            index: i(STATE),
+            offset: word(arena_pointer),
+        });
+    }
+    looped
+}
+
+/// Copies row 0 of each channel of a channel-major ring into its guard word, after the last
+/// row, so that a SIMD load at the last row gets row 0 as its PEy value. A convolution with
+/// history runs after every write of its input (the IR freezes it), so its guards are current.
+fn guards(code: &mut VisaProgram, net: &NetworkLayout, buffer: usize) {
+    let plan = &net.plan.buffers[buffer];
+    let ring = net
+        .rings
+        .iter()
+        .find(|ring| ring.buffer == buffer)
+        .expect("a convolution with history reads a ring");
+    code.push(V::LoadDmOffset {
+        dst: ureg_i(SCRATCH_INDEX),
+        index: i(STATE),
+        offset: word(ring.base),
+    });
+    for channel in 0..plan.channels {
+        let row0 = word(channel * plan.channel_words);
+        code.push(V::LoadDmOffset {
+            dst: ureg_r(2),
+            index: i(SCRATCH_INDEX),
+            offset: row0,
+        });
+        code.push(V::StoreDmOffset {
+            src: ureg_r(2),
+            index: i(SCRATCH_INDEX),
+            offset: row0 + word(plan.rows),
+        });
+    }
+}
+
+/// One row pair of a channel-major convolution: the multiply-adds, then the tail (the
+/// last products, residual, activation, stores and sum), which also loads the next row pair's
+/// sums (biases), first weight, first input and condition.
+fn paired_row(
+    code: &mut VisaProgram,
+    kernel: &ConvKernel,
+    stores: Stores,
+    terms: &[Term],
+    lanes: frame::Lanes,
+    macs: &[(usize, usize)],
+    input_access: &dyn Fn(Term, u8) -> DataAccess,
+) {
+    let input_register = |term: usize| match terms[term] {
+        Term::Input { .. } => 4 + (term % 2) as u8,
+        Term::Condition => 6,
+    };
+    let outputs = lanes.outputs;
+    let lanes = lanes.count();
+    let mut slots: Vec<Slot> = Vec::new();
+    let mut used = vec![false; lanes];
+    for (n, &(term, lane)) in macs.iter().enumerate() {
+        let lane_u8 = lane as u8;
+        let compute = if std::mem::replace(&mut used[lane], true) {
+            Compute::float_mul_alu(FloatMulAlu {
+                product: r(8 + lane_u8),
+                mul_x: r(lane_u8),
+                mul_y: r(input_register(term)),
+                op: AluOp::Add,
+                alu_dst: r(12 + lane_u8),
+                alu_x: r(8 + lane_u8),
+                alu_y: r(12 + lane_u8),
+            })
+            .expect("register groups of a multiply-add")
+        } else {
+            single(Instruction::FloatMul {
+                dst: r(8 + lane_u8),
+                lhs: r(lane_u8),
+                rhs: r(input_register(term)),
+            })
+        };
+        // The next multiply-add's weight; the last of the stream rewinds it.
+        let pm = macs
+            .get(n + 1)
+            .map(|&(_, next)| load(next as u8, WEIGHTS, if n + 2 == macs.len() { 9 } else { 8 }));
+        // The first instruction of a term loads the next term's input.
+        let starts_term = n == 0 || macs[n - 1].0 != term;
+        let dm = (starts_term && matches!(terms.get(term + 1), Some(Term::Input { .. })))
+            .then(|| input_access(terms[term + 1], input_register(term + 1)));
+        slots.push(Slot {
+            compute: Some(compute),
+            dm,
+            pm,
+        });
+    }
+
+    // The tail, scheduled after the multiply-adds. Results leave the sums (F12+o) for Fo, so
+    // that the next row pair's biases can load early: z = product + sum; z += residual; z =
+    // max(z, slope·z); stored, and added to (or copied into) the sum buffer through F8+o.
+    let tail_start = slots.len();
+    let mut ops: Vec<TailOp> = Vec::new();
+    let chain = |index: u8, o: usize| {
+        let base = if index >= 8 { 10 } else { 0 };
+        base + u8::from(o + 1 == outputs)
+    };
+    let o8 = |o: usize| o as u8;
+    if outputs == 1 {
+        ops.push(TailOp::Add(0, 8, 12));
+        if used[1] {
+            ops.push(TailOp::Add(1, 9, 13));
+            ops.push(TailOp::Add(0, 0, 1));
+        }
+    } else {
+        ops.extend((0..outputs).map(|o| TailOp::Add(o8(o), 8 + o8(o), 12 + o8(o))));
+    }
+    if kernel.residual.is_some() {
+        for o in 0..outputs {
+            ops.push(TailOp::Access(load(8 + o8(o), EXTRA, chain(EXTRA, o))));
+        }
+        ops.extend((0..outputs).map(|o| TailOp::Add(o8(o), 8 + o8(o), o8(o))));
+    }
+    if kernel.activation.is_some() {
+        ops.extend((0..outputs).map(|o| TailOp::Mul(8 + o8(o), o8(o), SLOPE)));
+        ops.extend((0..outputs).map(|o| TailOp::Max(o8(o), o8(o), 8 + o8(o))));
+    }
+    for o in 0..outputs {
+        ops.push(TailOp::Access(store(
+            o8(o),
+            stores.out,
+            chain(stores.out, o),
+        )));
+    }
+    match kernel.sum {
+        Some((_, true)) => {
+            for o in 0..outputs {
+                ops.push(TailOp::Access(store(
+                    o8(o),
+                    stores.sum,
+                    chain(stores.sum, o),
+                )));
+            }
+        }
+        Some((_, false)) => {
+            for o in 0..outputs {
+                ops.push(TailOp::Access(load(8 + o8(o), EXTRA, chain(EXTRA, o))));
+            }
+            ops.extend((0..outputs).map(|o| TailOp::Add(8 + o8(o), 8 + o8(o), o8(o))));
+            for o in 0..outputs {
+                ops.push(TailOp::Access(store(
+                    8 + o8(o),
+                    stores.sum,
+                    chain(stores.sum, o),
+                )));
+            }
+        }
+        None => {}
+    }
+    // The next row pair: its biases, first weight (the last of the stream when it is the only
+    // one), first input and condition.
+    for lane in 0..lanes {
+        ops.push(TailOp::Access(load(12 + lane as u8, WEIGHTS, 8)));
+    }
+    let first_weight = if macs.len() == 1 { 9 } else { 8 };
+    ops.push(TailOp::Access(load(macs[0].1 as u8, WEIGHTS, first_weight)));
+    ops.push(TailOp::Access(input_access(terms[0], 4)));
+    if kernel.condition.is_some() {
+        ops.push(TailOp::Access(load(6, COND, 8)));
+    }
+    schedule(&mut slots, tail_start, &ops);
+    for slot in slots {
+        if let Some(instruction) = instruction(slot.compute, slot.dm, slot.pm) {
+            code.push(instruction);
+        }
+    }
+}
+
+/// A step of a channel-major convolution's tail: `(dst, lhs, rhs)` registers, or a memory
+/// access.
+#[derive(Debug, Clone, Copy)]
+enum TailOp {
+    Add(u8, u8, u8),
+    Mul(u8, u8, u8),
+    Max(u8, u8, u8),
+    Access(DataAccess),
+}
+
+impl TailOp {
+    fn reads(self) -> Vec<u8> {
+        match self {
+            Self::Add(_, a, b) | Self::Mul(_, a, b) | Self::Max(_, a, b) => vec![a, b],
+            Self::Access(access) if access.direction == Direction::Store => {
+                vec![access.register.index()]
+            }
+            Self::Access(_) => vec![],
+        }
+    }
+
+    fn writes(self) -> Option<u8> {
+        match self {
+            Self::Add(dst, ..) | Self::Mul(dst, ..) | Self::Max(dst, ..) => Some(dst),
+            Self::Access(access) if access.direction == Direction::Load => {
+                Some(access.register.index())
+            }
+            Self::Access(_) => None,
+        }
+    }
+}
+
+/// Places `ops` in program order, each in the first slot from `start` where its unit is free
+/// and its operands are ready: a result one slot after its compute or load, a register written
+/// no earlier than its last read (an instruction reads before it writes), the accesses through
+/// one pointer in order. A multiply and an add share a slot when their registers fit the
+/// multifunction groups. A DM and a PM access share a slot only when the PM access reads the
+/// weights (L1 block 2): two accesses to the arena (block 0) in one cycle stall.
+fn schedule(slots: &mut Vec<Slot>, start: usize, ops: &[TailOp]) {
+    // (slot, op) of each op placed so far.
+    let mut placed: Vec<(usize, TailOp)> = Vec::new();
+    let mut alu: Vec<Option<TailOp>> = vec![None; slots.len()];
+    let mut mul: Vec<Option<TailOp>> = vec![None; slots.len()];
+    for &op in ops {
+        let mut earliest = start;
+        for &(at, before) in &placed {
+            let raw = op.reads().iter().any(|&r| before.writes() == Some(r));
+            let waw = op.writes().is_some() && op.writes() == before.writes();
+            let war = op.writes().is_some_and(|w| before.reads().contains(&w));
+            let same_pointer = matches!((op, before), (TailOp::Access(a), TailOp::Access(b))
+                if a.index == b.index);
+            if raw || waw || same_pointer {
+                earliest = earliest.max(at + 1);
+            } else if war {
+                earliest = earliest.max(at);
+            }
+        }
+        let arena_pm = |access: Option<DataAccess>| access.is_some_and(|a| a.index != i(WEIGHTS));
+        let fits =
+            |at: usize, slots: &[Slot], alu: &[Option<TailOp>], mul: &[Option<TailOp>]| match op {
+                TailOp::Access(access) if access.index.index() >= 8 => {
+                    slots[at].pm.is_none() && !(arena_pm(Some(access)) && slots[at].dm.is_some())
+                }
+                TailOp::Access(_) => slots[at].dm.is_none() && !arena_pm(slots[at].pm),
+                TailOp::Add(..) | TailOp::Max(..) => {
+                    alu[at].is_none() && mul[at].is_none_or(|m| pair(op, m).is_some())
+                }
+                TailOp::Mul(..) => {
+                    mul[at].is_none() && alu[at].is_none_or(|a| pair(a, op).is_some())
+                }
+            };
+        let at = (earliest..slots.len())
+            .find(|&at| fits(at, slots, &alu, &mul))
+            .unwrap_or_else(|| {
+                while slots.len() < earliest {
+                    slots.push(Slot::default());
+                    alu.push(None);
+                    mul.push(None);
+                }
+                slots.push(Slot::default());
+                alu.push(None);
+                mul.push(None);
+                slots.len() - 1
+            });
+        match op {
+            TailOp::Access(access) if access.index.index() >= 8 => slots[at].pm = Some(access),
+            TailOp::Access(access) => slots[at].dm = Some(access),
+            TailOp::Add(..) | TailOp::Max(..) => alu[at] = Some(op),
+            TailOp::Mul(..) => mul[at] = Some(op),
+        }
+        placed.push((at, op));
+    }
+    for at in start..slots.len() {
+        slots[at].compute = match (alu[at], mul[at]) {
+            (Some(a), Some(m)) => Some(pair(a, m).expect("paired when placed")),
+            (Some(op), None) | (None, Some(op)) => Some(single(match op {
+                TailOp::Add(dst, lhs, rhs) => Instruction::FloatAdd {
+                    dst: r(dst),
+                    lhs: r(lhs),
+                    rhs: r(rhs),
+                },
+                TailOp::Mul(dst, lhs, rhs) => Instruction::FloatMul {
+                    dst: r(dst),
+                    lhs: r(lhs),
+                    rhs: r(rhs),
+                },
+                TailOp::Max(dst, lhs, rhs) => Instruction::FloatMax {
+                    dst: r(dst),
+                    lhs: r(lhs),
+                    rhs: r(rhs),
+                },
+                TailOp::Access(_) => unreachable!("accesses are not computes"),
+            })),
+            (None, None) => None,
+        };
+    }
+}
+
+/// An add and a multiply in one multifunction compute, when their inputs fit its register
+/// groups (both operations commute) and their results differ.
+fn pair(add: TailOp, multiply: TailOp) -> Option<Compute> {
+    let (TailOp::Add(sum, a, b), TailOp::Mul(product, x, y)) = (add, multiply) else {
+        return None;
+    };
+    let group = |register: u8, base: u8| register & !3 == base;
+    let (alu_x, alu_y) = [(a, b), (b, a)]
+        .into_iter()
+        .find(|&(p, q)| group(p, 8) && group(q, 12))?;
+    let (mul_x, mul_y) = [(x, y), (y, x)]
+        .into_iter()
+        .find(|&(p, q)| group(p, 0) && group(q, 4))?;
+    Compute::float_mul_alu(FloatMulAlu {
+        product: r(product),
+        mul_x: r(mul_x),
+        mul_y: r(mul_y),
+        op: AluOp::Add,
+        alu_dst: r(sum),
+        alu_x: r(alu_x),
+        alu_y: r(alu_y),
+    })
+    .ok()
+}
+
 /// The steps of tanh for one element (see [`crate::network::tanh`]), on the registers of one
 /// element group: `(op, destination, left, right)` with a register as `Ok(offset)` from the
 /// group's base or a constant as `Err(index in TANH_CONSTANTS)`.
@@ -640,8 +1249,15 @@ fn tanh(
     set(code, ureg_m(8), 2);
     set(code, ureg_m(9), -2 * (TANH_CONSTANTS.len() as i32 - 1));
     simd(code, true, MODE1_PEYEN);
-    let iterations = BLOCK_SAMPLES * padded(&net.plan.buffers[buffer]) / 4;
-    let looped = loop_cost(code, iterations, |code| tanh_body(code, sum));
+    let blocks = blocks(net, buffer);
+    let pointers: &[u8] = match sum {
+        Some((_, false)) => &[SRC, OUT, SCRATCH_INDEX, OPERAND],
+        Some((_, true)) => &[SRC, OUT, OPERAND],
+        None => &[SRC, OUT],
+    };
+    let looped = per_block(code, blocks, pointers, |code| {
+        loop_cost(code, blocks.1 / 4, |code| tanh_body(code, sum))
+    });
     simd(code, false, MODE1_PEYEN);
     looped
 }
@@ -802,7 +1418,6 @@ fn elementwise(
     output: usize,
     kind: Elementwise,
 ) -> u64 {
-    let buffer = &net.plan.buffers[output];
     point(code, net, SRC, input);
     point(code, net, OUT, output);
     if let Elementwise::Add = kind {
@@ -814,8 +1429,21 @@ fn elementwise(
     if let Elementwise::Activation(function) = kind {
         constants(code, function);
     }
-    let pairs = BLOCK_SAMPLES * padded(buffer) / 2;
-    let looped = loop_cost(code, pairs, |code| match kind {
+    let blocks = blocks(net, output);
+    let pointers: &[u8] = match kind {
+        Elementwise::Add => &[SRC, OUT, OPERAND],
+        _ => &[SRC, OUT],
+    };
+    let looped = per_block(code, blocks, pointers, |code| {
+        loop_cost(code, blocks.1 / 2, |code| elementwise_body(code, kind))
+    });
+    simd(code, false, MODE1_PEYEN);
+    looped
+}
+
+/// One word pair of an elementwise kernel.
+fn elementwise_body(code: &mut VisaProgram, kind: Elementwise) {
+    match kind {
         Elementwise::Copy => {
             code.push(one_access(None, load(0, SRC, 3)));
             code.push(one_access(None, store(0, OUT, 3)));
@@ -847,9 +1475,7 @@ fn elementwise(
             activation(code, function);
             code.push(one_access(None, store(0, OUT, 3)));
         }
-    });
-    simd(code, false, MODE1_PEYEN);
-    looped
+    }
 }
 
 /// Constants of an activation in both PEs (a Type 17 immediate load sets Rn and Sn in SIMD).

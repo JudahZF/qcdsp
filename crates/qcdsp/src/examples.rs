@@ -184,16 +184,21 @@ pub fn envelope_filter() -> Result<Block> {
 pub struct WavenetArray {
     pub input: usize,
     pub channels: usize,
+    /// Taps of each layer's dilated convolution: 3 in NAM trainer models, 6 in A2.
+    pub kernel: usize,
+    pub activation: crate::Activation,
     pub head: usize,
+    /// Taps of the head convolution: 1 in NAM trainer models, 16 in A2.
+    pub head_kernel: usize,
     pub head_bias: bool,
     pub dilations: Vec<usize>,
 }
 
-/// A NAM-style WaveNet (kernel 3, tanh, ungated) as an IR 3 network, with deterministic
-/// pseudo-random weights in NAM's file order and an "Input" and "Output" gain. It shows the
-/// network operations and exercises the frame kernels; it is not a trained model.
+/// A NAM-style WaveNet (ungated) as an IR 3 network, with deterministic pseudo-random weights
+/// in NAM's file order and an "Input" and "Output" gain. It shows the network operations and
+/// exercises the frame kernels; it is not a trained model.
 pub fn wavenet(arrays: &[WavenetArray]) -> Result<Block> {
-    use crate::{Activation, NetworkBuilder};
+    use crate::NetworkBuilder;
     let mut seed = 0x2545_f491_4f6c_dd1d_u64;
     let mut take = |n: usize| -> Vec<f32> {
         (0..n)
@@ -220,9 +225,10 @@ pub fn wavenet(arrays: &[WavenetArray]) -> Result<Block> {
         let mut sum = head;
         for &dilation in &array.dilations {
             let z = net.buffer(c);
-            net.conv(v, z, 3, dilation, take(c * c * 3), Some(take(c)), false);
+            let k = array.kernel;
+            net.conv(v, z, k, dilation, take(c * c * k), Some(take(c)), false);
             net.conv(x, z, 1, 1, take(c), None, true);
-            net.activation(z, Activation::Tanh);
+            net.activation(z, array.activation);
             sum = Some(match sum {
                 None => {
                     let s = net.buffer(c);
@@ -240,10 +246,10 @@ pub fn wavenet(arrays: &[WavenetArray]) -> Result<Block> {
             v = next;
         }
         let out = net.buffer(array.head);
-        let weights = take(array.head * c);
+        let weights = take(array.head * c * array.head_kernel);
         let bias = array.head_bias.then(|| take(array.head));
         let sum = sum.ok_or_else(|| crate::Error::Invalid("a layer array has no layers".into()))?;
-        net.conv(sum, out, 1, 1, weights, bias, false);
+        net.conv(sum, out, array.head_kernel, 1, weights, bias, false);
         head = Some(out);
         input = v;
     }
