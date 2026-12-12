@@ -53,7 +53,7 @@ pub(super) const ARENA: u8 = 3; // I3
 pub(super) const SCRATCH_INDEX: u8 = 4; // I4, caller-saved
 const STACK: u8 = 7; // I7
 pub(super) const FRAME: u8 = 6; // I6
-/// Process of a network block: the network output row of this sample (two words a row).
+/// Process of a network block: the network output row of this sample.
 const NETWORK_OUTPUT: u8 = 5; // I5
 
 /// The generated routines: the parcels that follow the stock Volume code, their entries and
@@ -738,10 +738,11 @@ fn process(block: &Block, layout: &Layout, kernel: &Kernel) -> Result<(Vec<u16>,
             _ => 0,
         };
         per_sample = per_sample.max(instructions + 4 * delay_setups + 2 + sd);
-        if network.is_some() {
+        if let Some(net) = layout.network.as_ref().filter(|_| network.is_some()) {
+            let output = &net.plan.buffers[network.expect("a network block").output];
             code.push(V::ModifyIndex {
                 index: i(NETWORK_OUTPUT),
-                offset: 2,
+                offset: word(output.row_words),
             });
             per_sample += 1;
         }
