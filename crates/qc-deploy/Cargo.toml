@@ -6,6 +6,7 @@ rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 repository.workspace = true
+description = "Offline staging, backup/restore and guarded SSH deployment for Quad Cortex blocks"
 
 [dependencies]
 qc-format.workspace = true

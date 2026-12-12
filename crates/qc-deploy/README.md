@@ -7,7 +7,7 @@ guarded SSH device deployment. Planning and dry runs never connect to a device.
 
 1. Make the set of accepted `FirmwarePin`s. Each pin holds the SHA-256 of `ZenUI`
    and all five `RUNTIME_FILES` of one build. These are **on-disk/encrypted hashes**,
-   not the Python installer's plaintext runtime hashes. `known_pins(&kernels)` makes
+   not plaintext runtime hashes. `known_pins(&kernels)` makes
    the pins of the supported builds (`KNOWN_BUILDS`: CorOS 4.1.0 and 4.1.1). The
    crate records only the hashes that are the same on every unit. The installer
    translates the two `ZPUKernel` files per unit, so their hashes come from the
@@ -178,8 +178,8 @@ It tests the actual rendered shell; it is not a sandbox for arbitrary supplied s
 
 A staged directory holds `manifest.json` and six files under `files/`: the encrypted
 core 1 clone, three plaintext `diffs.blob` files, encrypted `moduleReport.xml`, and
-`ModelRepo.xml`. It is a qcdsp stock-clone format, **not** a compatible reader/writer
-for Tim's version-2 ZIP packages. A backup holds `receipt.json` and the five original
+`ModelRepo.xml`. It is a qcdsp-specific staging layout, **not** a third-party ZIP
+package format. A backup holds `receipt.json` and the five original
 files under `before/`. The new clone must not previously exist, so uninstall removes
 it rather than overwriting another blob. Neither artifact holds encryption keys.
 
@@ -230,9 +230,8 @@ It re-encrypts the stock plaintext with invented secrets and uses synthetic firm
 `cargo clippy -p qc-deploy --all-targets --no-deps -- -D warnings` checks this crate.
 No vendor keys, blobs, firmware, or kernel maps are in this crate or its fixtures.
 
-## Format references
+## Format implementation
 
-The field layouts were read from the local research specification and Python toolkit
-`install.py`, `package.py`, and `diffs.py`. This crate uses the independently implemented
-`qc-format` for XML, ModuleBlob, diff, and cryptographic operations. It does not link
-GPL disassembler code, copy prepared proprietary payloads, or ship runtime maps.
+This crate uses the independently implemented `qc-format` for XML, ModuleBlob, diff,
+and cryptographic operations. It does not link GPL disassembler code, copy proprietary
+payloads, or ship runtime maps.

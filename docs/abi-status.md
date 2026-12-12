@@ -1,6 +1,6 @@
 # QC block ABI used by generated blocks
 
-This is a summary of the block ABI recovered during Tetrad research. The full disassembly notes are private research and are not part of this repository.
+This is a summary of the block ABI that generated blocks target. This repository contains no stock disassembly or vendor firmware.
 
 ## Generated block design
 
@@ -18,7 +18,7 @@ Per-core diff records are rebuilt by applying Volume's records to the stock blob
 
 ## Heap arena (state larger than 0x7fff bytes)
 
-Volume allocates the state with an `r4=imm16` (0x15b), so it holds at most 0x7fff bytes. When the per-channel banks (states, delay cursors, spills, delay buffers) do not fit, `Layout` moves them to an **arena** from kernel heap 0 (the DM heap, L1 block 0, 153,592 bytes; static RE note `dsp-heap-for-generated-blocks-20261022.md` §2). Parameters and control slots stay in the state, followed by one word: the arena pointer. Heap 0 is the larger L1 heap and Volume's own state comes from it; the scalar graph never pairs a DM and a PM access, so heap 1 (PM) would gain it nothing (networks keep their weights there, see below).
+Volume allocates the state with an `r4=imm16` (0x15b), so it holds at most 0x7fff bytes. When the per-channel banks (states, delay cursors, spills, delay buffers) do not fit, `Layout` moves them to an **arena** from kernel heap 0 (the DM heap, L1 block 0, 153,592 bytes). Parameters and control slots stay in the state, followed by one word: the arena pointer. Heap 0 is the larger L1 heap and Volume's own state comes from it; the scalar graph never pairs a DM and a PM access, so heap 1 (PM) would gain it nothing (networks keep their weights there, see below).
 
 | Callback | With an arena |
 | --- | --- |
@@ -28,9 +28,9 @@ Volume allocates the state with an `r4=imm16` (0x15b), so it holds at most 0x7ff
 | destroy (ctx[8]) | `heap_free(0, pointer)` (k1 `0x16ad7e`) when nonzero, then the tail jump to stock destroy 0x11 (which frees the state). ctx[8] has no null check in the kernel, so it is always installed. |
 | live reset (ctx[16]) | Stock; the arena is kept. |
 
-The kernel call is the stock C call, copied from digital_delay `0x38c2..0x38c8` (heap_malloc) and `0x399d..0x39a6` (heap_free): `r4 = heap`; `CJUMP addr (DB)` (Type 25a, `1804 hi lo`); `DM(I7,M7) = R2`; `DM(I7,M7) = <return − 1>` (Type 16a, kind-7 relocation). The same shape calls `malloc` in Volume's entry (`0x15b..0x161`). The heap call from the entry's context follows digital_delay, which allocates its delay lines from its entry (note §4.1); freeing from destroy follows its destructor (`0x398d..0x3a14`).
+The kernel call is the stock C call, copied from digital_delay `0x38c2..0x38c8` (heap_malloc) and `0x399d..0x39a6` (heap_free): `r4 = heap`; `CJUMP addr (DB)` (Type 25a, `1804 hi lo`); `DM(I7,M7) = R2`; `DM(I7,M7) = <return − 1>` (Type 16a, kind-7 relocation). The same shape calls `malloc` in Volume's entry (`0x15b..0x161`). The heap call from the entry's context follows digital_delay, which allocates its delay lines from its entry; freeing from destroy follows its destructor (`0x398d..0x3a14`).
 
-The core 2–4 addresses of the two functions come from the user's own data: `KernelMap::add_stock_calls` on a stock blob that calls both (`template::KERNEL_CALL_SOURCE`, digital_delay) and its per-core records; `VolumeTemplate::with_kernel` takes the map. On the 4.1.x corpus this harvest gives all 188 calls of the research map, with no difference. The DM heap figure adds `(arena + 11) & !7`; a block whose figure exceeds heap 0 is refused.
+The core 2–4 addresses of the two functions come from the user's own data: `KernelMap::add_stock_calls` on a stock blob that calls both (`template::KERNEL_CALL_SOURCE`, digital_delay) and its per-core records; `VolumeTemplate::with_kernel` takes the map. On the 4.1.x corpus this harvest gives all 188 calls of `kernel_call_map.json`, with no difference. The DM heap figure adds `(arena + 11) & !7`; a block whose figure exceeds heap 0 is refused.
 
 Generated process first runs the control steps once (parameter-only expressions, written to control slots after the parameter values), then for each channel a 32-sample loop of the sample steps. The sample steps load values at first use, write states as soon as their old value is dead, and spill to per-channel slots when registers run out. Layout: `crates/qcdsp/src/device/layout.rs`.
 
@@ -70,7 +70,7 @@ All generated memory accesses are unqualified normal-word accesses with word off
 
 - Hardware execution: Gain (model id 16901) previously installed, passed ZenUI's integrity check and loaded in a preset (2026-10-06); it was uninstalled on 2026-10-16 to restore stock Cortex Control compatibility. On 2026-10-22 Tetrad deployed generated blocks through the stock BlobLoad path (no file install) on one CorOS 4.1.1 unit and compared USB audio with the host reference: Gain (8e-9), a tanh saturator (2e-6), slapback (5e-9), a 9000-sample arena echo (6e-9), a NAM LSTM (1.2e-6) and a small NAM WaveNet (7e-7). The biquad, tremolo, envelope filter and Sweep Synth examples are not yet tested on the device.
 - The DM heap figure follows the kernel allocator: `(bytes + 11) & ~7` per allocation (k1 `0x16adfa`), with Volume's state allocation replaced by the generated one, plus the arena.
-- Arena proofs on a unit (2026-10-22, through Tetrad, CorOS 4.1.1; proof IDs from the dsp-heap note):
+- Arena verification on a unit (2026-10-22, through Tetrad, CorOS 4.1.1):
   - P1 passed: a 9000-sample stereo echo (72 KB heap-0 arena) starts and matches the host within 6e-9.
   - P2 passed: 100 redeploys leave the four cores' DM heap figures unchanged.
   - P3 measured: eight delay lines cost the same with their banks in Volume's state or in a heap-0 arena (18 % of core 2), and 34–36 % with the banks in an SD arena: about 37 extra cycles for each of 1280 bank accesses per call. The estimate charges 40 (`SD_ACCESS_CYCLES`).
